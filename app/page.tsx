@@ -1,364 +1,236 @@
-
 "use client"
-import { OrderList } from "@/components/order-list"
-import { MapView } from "@/components/map-view"
-import { Header } from "@/components/header"
-import type { Order } from "@/lib/types"
-import { getSupabase, getSupabaseOther } from "@/lib/supabase"
-import React, { useState, useEffect } from 'react';
-import { Package, MapPin, Phone, User, Navigation, CheckCircle, Clock, AlertCircle, Map, RefreshCw, ShoppingBag, ChevronDown, ChevronUp } from 'lucide-react';
+import React, { useState } from 'react';
+import { useOrders } from '@/hooks/useOrders';
+import { startNavigation } from '@/utils/navigation';
+import { getRecentPendingOrders, getHistoryOrders } from '@/utils/orderFilters';
+import type { FilterType, SortMode, ViewType } from '@/lib/types';
+import { DashboardHeader } from '@/components/dashboard/DashboardHeader';
+import { FilterTabs } from '@/components/dashboard/FilterTabs';
+import { ConnectionStatus } from '@/components/dashboard/ConnectionStatus';
+import { OlderOrdersToggle } from '@/components/dashboard/OlderOrdersToggle';
+import { OrdersList } from '@/components/dashboard/OrdersList';
+import { BottomNavigation } from '@/components/dashboard/BottomNavigation';
+import ViewMode from '@/components/dashboard/ViewMode';
+import { X } from 'lucide-react';
+import { calculateDistance, WAREHOUSE } from '@/lib/helper';
+import { MapplsMap } from '@/components/dashboard/MapView';
 
 export default function DeliveryApp() {
-  // Use `any[]` because the UI renders extended fields from the DB (order_items, email, totals)
-  const [orders, setOrders] = useState<any[]>([]);
-  const [view, setView] = useState('list');
-  const [filter, setFilter] = useState('all');
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [expandedIds, setExpandedIds] = useState<string[]>([])
-  const [showOlderPending, setShowOlderPending] = useState(false)
+  const [view, setView] = useState<ViewType>('list');
+  const [filter, setFilter] = useState<FilterType>('all');
+  const [expandedIds, setExpandedIds] = useState<string[]>([]);
+  const [showOlderPending, setShowOlderPending] = useState(false);
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [openMap, setIsOpenMap] = useState<boolean>(false);
+  const [sortMode, setSortMode] = useState<SortMode>('optimal');
 
-  // Local client for Supabase (prefer optional secondary project)
-  const supabaseClient = (() => {
-    try {
-      // getSupabaseOther may be undefined if not exported in this environment
-      // @ts-ignore
-      const other = typeof getSupabaseOther !== "undefined" ? getSupabaseOther() : null
-      return other ?? getSupabase()
-    } catch (e) {
-      return getSupabase()
-    }
-  })()
-
-  const isSupabaseConnected = Boolean(supabaseClient)
-
-  useEffect(() => {
-    fetchOrders()
-
-    // Create real-time subscription if supabase client available
-    const supabaseOther = getSupabaseOther ? getSupabaseOther() : null
-    const supabaseClient = supabaseOther ?? getSupabase()
-
-    let subscription: any | null = null
-    if (supabaseClient) {
-      try {
-        subscription = supabaseClient
-          .channel("orders_channel")
-          .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => {
-            fetchOrders()
-          })
-          .subscribe()
-      } catch (e) {
-        console.warn("[v0] Failed to create supabase subscription:", e)
-      }
-    }
-
-    return () => {
-      if (subscription && typeof subscription.unsubscribe === "function") {
-        try {
-          subscription.unsubscribe()
-        } catch (e) {
-          /* noop */
-        }
-      }
-    }
-  }, [filter]);
+  const { orders, loading, refreshing, isSupabaseConnected, handleRefresh, updateOrderStatus } = useOrders(filter);
 
   const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-  }
+    setExpandedIds((prev) => 
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
 
-  const fetchOrders = async (): Promise<void> => {
-    if (!refreshing) setLoading(true);
-    try {
-      // Fetch orders with order_items
-      const supabaseOther = getSupabaseOther ? getSupabaseOther() : null
-      const supabaseClient = supabaseOther ?? getSupabase()
-      if (!supabaseClient) {
-        console.warn("[v0] Supabase not available for fetching orders")
-        setOrders([])
-        return
-      }
+  // Prepare filtered lists
+  const allPendingOrders = orders.filter((o) => o.status === 'pending');
+  const pendingOrders = getRecentPendingOrders(orders);
+  const historyOrders = getHistoryOrders(orders);
 
-      let query = supabaseClient
-        .from("orders")
-        .select(
-          `*, order_items(id, product_id, quantity, price, products(title, image, price))`
-        )
-        .order("created_at", { ascending: true })
+  const shownOrders = filter === 'all' ? orders : filter === 'pending' ? (showOlderPending ? allPendingOrders : pendingOrders) : filter === 'history' ? historyOrders : orders.filter((o) => o.status === filter);
 
-      if (filter !== 'all') {
-        query = query.eq('status', filter);
-      }
+  // Handle navigation - now updates view instead of opening new tab
+  const handleNavigateToOrder = (order: any) => {
+    setSelectedOrderId(order.id);
+    // setView('map');
+    setIsOpenMap(true);
+    // Smooth scroll to map on mobile
+    setTimeout(() => {
+      document.getElementById('map')?.scrollIntoView({ behavior: 'smooth' });
+    }, 100);
+  };
 
-  const { data, error } = await query;
+  
+  // Calculate total distance
+  const totalDistance = shownOrders.reduce((total, order, index) => {
+    if (index === 0) {
+      return calculateDistance(
+        WAREHOUSE.lat, 
+        WAREHOUSE.lng, 
+        order.delivery_lat!, 
+        order.delivery_lng!
+      );
+    }
+    const prevOrder = shownOrders[index - 1];
+    return total + calculateDistance(
+      prevOrder.delivery_lat!, 
+      prevOrder.delivery_lng!,
+      order.delivery_lat!, 
+      order.delivery_lng!
+    );
+  }, 0);
+
+
+  // Add this function before sortedOrders useMemo
+  const optimizeRoute = (ordersList: any[]) => {
+    if (ordersList.length === 0) return [];
+    
+    const optimized: any[] = [];
+    const remaining = [...ordersList].filter(o => o.delivery_lat && o.delivery_lng);
+    let currentLat = WAREHOUSE.lat;
+    let currentLng = WAREHOUSE.lng;
+    
+    while (remaining.length > 0) {
+      let nearestIndex = 0;
+      let minDistance = Infinity;
       
-      if (error) {
-        console.error('Supabase error:', error);
-        return;
-      }
-
-      const fetched = (data as any[]) || []
-      console.log(`[v0] fetched orders: total=${fetched.length}`)
-      setOrders(fetched)
-
-      // auto-show older pending if user is on pending tab and there are older pending orders
-      try {
-        const allPending = fetched.filter((o) => o.status === 'pending')
-        const twoDaysAgoLocal = Date.now() - 2 * 24 * 60 * 60 * 1000
-        const recentPending = allPending.filter((o) => new Date(o.created_at).getTime() >= twoDaysAgoLocal)
-        if (filter === 'pending' && recentPending.length === 0 && allPending.length > 0) {
-          console.log(`[v0] pending tab has no recent items, auto-showing older pending (${allPending.length})`)
-          setShowOlderPending(true)
+      for (let i = 0; i < remaining.length; i++) {
+        const dist = calculateDistance(
+          currentLat, 
+          currentLng, 
+          remaining[i].delivery_lat!, 
+          remaining[i].delivery_lng!
+        );
+        
+        if (dist < minDistance) {
+          minDistance = dist;
+          nearestIndex = i;
         }
-      } catch (e) {
-        /* ignore parsing errors */
       }
-    } catch (error) {
-      console.error('Error fetching orders:', error);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+      
+      const nearest = remaining.splice(nearestIndex, 1)[0];
+      optimized.push(nearest);
+      currentLat = nearest.delivery_lat;
+      currentLng = nearest.delivery_lng;
     }
+    
+    return optimized;
   };
 
-  const handleRefresh = () => {
-    setRefreshing(true);
-    fetchOrders();
-  };
+  // Then update the sortedOrders useMemo:
+  const sortedOrders = React.useMemo(() => {
+    if (!shownOrders.length) return [];
 
-  const updateOrderStatus = async (orderId: string, newStatus: string): Promise<void> => {
-    try {
-      const supabaseOther = getSupabaseOther ? getSupabaseOther() : null
-      const supabaseClient = supabaseOther ?? getSupabase()
-      if (!supabaseClient) throw new Error('Supabase client not available')
+    const copy = [...shownOrders];
 
-      const { error } = await supabaseClient
-        .from('orders')
-        .update({ status: newStatus, updated_at: new Date().toISOString() })
-        .eq('id', orderId)
-
-      if (error) throw error;
-      fetchOrders();
-    } catch (error) {
-      console.error('Error updating order:', error);
-      alert('Failed to update order status');
+    switch (sortMode) {
+      case 'time':
+        return copy.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+      case 'distance':
+        return copy.sort((a, b) => {
+          const distA = calculateDistance(WAREHOUSE.lat, WAREHOUSE.lng, a.delivery_lat!, a.delivery_lng!);
+          const distB = calculateDistance(WAREHOUSE.lat, WAREHOUSE.lng, b.delivery_lat!, b.delivery_lng!);
+          return distA - distB;
+        });
+      case 'optimal':
+        return optimizeRoute(copy);  // ✅ Now uses actual optimization
+      default:
+        return copy;
     }
-  };
+  }, [shownOrders, sortMode]);
 
-  const startNavigation = (order: any) => {
-    // Prefer latitude/longitude if available
-    if (order?.delivery_lat && order?.delivery_lng) {
-      const lat = order.delivery_lat
-      const lng = order.delivery_lng
-      window.open(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`, "_blank")
-      return
-    }
-
-    const addressParts = [order?.delivery_address, order?.delivery_city, order?.delivery_state, order?.delivery_zip_code].filter(Boolean)
-    const fullAddress = addressParts.join(", ")
-    const encodedAddress = encodeURIComponent(fullAddress)
-    window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodedAddress}`, "_blank")
-  }
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'pending': return 'bg-yellow-500';
-      case 'processing': return 'bg-blue-500';
-      case 'shipped': return 'bg-purple-500';
-      case 'delivered': return 'bg-green-500';
-      case 'cancelled': return 'bg-red-500';
-      default: return 'bg-gray-500';
-    }
-  };
-
-  const getStatusIcon = (status: string) => {
-    switch (status) {
-      case 'pending': return <Clock className="w-5 h-5" />;
-      case 'processing': 
-      case 'shipped': return <Navigation className="w-5 h-5" />;
-      case 'delivered': return <CheckCircle className="w-5 h-5" />;
-      default: return <AlertCircle className="w-5 h-5" />;
-    }
-  };
-
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-IN', {
-      style: 'currency',
-      currency: 'INR',
-      maximumFractionDigits: 0,
-    }).format(amount);
-  };
-
-  // prepare filtered lists for rendering (only 2 days for pending)
-  const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000
-  const allPendingOrders = orders.filter((o: any) => o.status === 'pending')
-  const pendingOrders = allPendingOrders.filter((o: any) => new Date(o.created_at).getTime() >= twoDaysAgo)
-  const historyOrders = orders.filter((o: any) => new Date(o.created_at).getTime() < twoDaysAgo || o.status === 'delivered')
-  const shown = filter === 'all'
-    ? orders
-    : filter === 'pending'
-    ? showOlderPending ? allPendingOrders : pendingOrders
-    : filter === 'history'
-    ? historyOrders
-    : orders.filter((o: any) => o.status === filter)
 
   return (
-    <div className="min-h-screen bg-gray-100 pb-20">
-      {/* Header */}
-      <div className="bg-gradient-to-r from-blue-600 to-blue-700 text-white p-4 sticky top-0 z-20 shadow-lg">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-2xl font-bold flex items-center gap-2">
-              <Package className="w-7 h-7" />
-              Delivery Dashboard
-            </h1>
-            <p className="text-sm text-blue-100 mt-1">{orders.length} orders</p>
-          </div>
-          <button
-            onClick={handleRefresh}
-            disabled={refreshing}
-            className="bg-white/20 p-2 rounded-lg active:bg-white/30 transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`w-5 h-5 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
+    <main className="min-h-screen bg-gray-100 pb-20">
+      <DashboardHeader 
+        orderCount={orders.length}
+        onRefresh={handleRefresh}
+        refreshing={refreshing}
+      />
 
-      {/* Filter Tabs */}
-      <div className="bg-white shadow-sm sticky top-20 z-10">
-        <div className="flex overflow-x-auto">
-          {['all', 'pending', 'delivered', 'history'].map((tab) => (
-            <button
-              key={tab}
-              onClick={() => setFilter(tab)}
-              className={`flex-1 min-w-max px-4 py-3 text-sm font-medium capitalize transition-colors ${
-                filter === tab
-                  ? 'text-blue-600 border-b-2 border-blue-600 bg-blue-50'
-                  : 'text-gray-600 border-b-2 border-transparent'
-              }`}
-            >
-              {tab}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Orders List View */}
-      {view === 'list' && (
-        <div className="p-4 space-y-3">
-            {/* Connection status */}
-            <div className={`p-2 rounded text-sm ${isSupabaseConnected ? 'bg-green-50 text-green-700' : 'bg-yellow-50 text-yellow-700'}`}>
-              {isSupabaseConnected ? 'Connected to Supabase' : 'Supabase not connected — showing local data or nothing'}
-            </div>
-
-            {/* If pending is empty but there are older pending orders, allow showing them */}
-            {filter === 'pending' && pendingOrders.length === 0 && allPendingOrders.length > 0 && (
-              <div className="p-2 bg-yellow-50 rounded flex items-center justify-between">
-                <div className="text-sm text-yellow-800">No recent pending orders (last 2 days).</div>
-                <button onClick={() => setShowOlderPending((s) => !s)} className="text-sm underline text-yellow-800">
-                  {showOlderPending ? 'Hide older pending' : 'Show older pending'}
+      <FilterTabs
+        activeFilter={filter}
+        onFilterChange={setFilter}
+      />
+      
+      <div className='flex w-full h-[90vh]'>
+        <div className='w-full'>
+          {filter !== 'all' && (
+            <ViewMode 
+              sortMode={sortMode} 
+              setSortMode={setSortMode} 
+              sortedOrders={sortedOrders} 
+              totalDistance={totalDistance} 
+            />
+          )}
+        
+          <div className='flex flex-col md:flex-row w-full gap-2 p-2'>
+            {/* Mobile Map */}
+            {openMap && (
+              <div 
+                id='map'
+                className='flex relative md:hidden w-full rounded-lg bg-white shadow-md overflow-hidden'
+                style={{ minHeight: '400px', height: '50vh' }}
+              >
+                <button 
+                  onClick={() => setIsOpenMap(false)}
+                  className="absolute top-2 right-2 z-10 bg-white rounded-full p-1 shadow-lg hover:bg-gray-100"
+                >
+                  <X className="w-5 h-5 text-gray-600" />
                 </button>
+                <MapplsMap
+                  orders={sortedOrders}
+                  warehouseLocation={WAREHOUSE}
+                  selectedOrderId={selectedOrderId}
+                  onOrderSelect={setSelectedOrderId}
+                />
               </div>
             )}
 
-          {loading ? (
-            <div className="flex justify-center items-center py-12">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+            {/* List view */}
+            <div className={`${view === 'list' ? 'block' : 'hidden md:block'} flex-1`}>
+              <div className="space-y-3">
+                <ConnectionStatus isConnected={isSupabaseConnected} />
+
+                {filter === 'pending' && 
+                pendingOrders.length === 0 && 
+                allPendingOrders.length > 0 && (
+                  <OlderOrdersToggle 
+                    showOlder={showOlderPending}
+                    onToggle={() => setShowOlderPending((s) => !s)}
+                  />
+                )}
+
+                <OrdersList
+                  orders={sortedOrders}
+                  loading={loading}
+                  expandedIds={expandedIds}
+                  onToggleExpand={toggleExpand}
+                  onNavigate={handleNavigateToOrder}
+                  onMarkDelivered={(id) => updateOrderStatus(id, 'delivered')}
+                />
+              </div>
             </div>
-          ) : orders.length === 0 ? (
-            <div className="text-center py-12 bg-white rounded-lg shadow">
-              <Package className="w-16 h-16 mx-auto text-gray-300 mb-3" />
-              <p className="text-gray-500">No orders found</p>
-              <p className="text-sm text-gray-400 mt-1">Orders will appear here</p>
-            </div>
-          ) : (
-            <>
-            {shown.map((order: any) => {
-              const expanded = expandedIds.includes(order.id)
-              return (
-                <div key={order.id} className="bg-white rounded-lg shadow-md overflow-hidden">
-                  <div className="p-3 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className={`w-2 h-8 rounded ${order.status === 'pending' ? 'bg-yellow-400' : order.status === 'delivered' ? 'bg-green-500' : 'bg-gray-400'}`} />
-                      <div>
-                        <div className="text-sm font-semibold text-gray-900">{order.customer_name}</div>
-                        <div className="text-xs text-gray-500">{order.order_number || `#${order.id.slice(0,8)}`}</div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button onClick={() => toggleExpand(order.id)} className="p-2">
-                        {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                      </button>
-                      <button onClick={() => startNavigation(order)} className="bg-blue-600 text-white px-3 py-1 rounded text-sm">
-                        Navigate
-                      </button>
-                      {order.status === 'pending' && (
-                        <button onClick={() => updateOrderStatus(order.id, 'delivered')} className="bg-green-600 text-white px-3 py-1 rounded text-sm">
-                          Done Delivery
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {expanded && (
-                    <div className="p-3 border-t">
-                      <div className="text-sm text-gray-700">{order.delivery_address}</div>
-                      <div className="text-xs text-gray-500 mt-1">{order.customer_phone}</div>
-                      <div className="mt-2">
-                        <button onClick={() => startNavigation(order)} className="text-sm bg-blue-600 text-white px-2 py-1 rounded">
-                          Navigate to address
-                        </button>
-                      </div>
-                      {order.order_items && (
-                        <div className="mt-2">
-                          {order.order_items.map((item: any) => (
-                            <div key={item.id} className="flex items-center gap-2 text-sm py-1">
-                              <div className="flex-1">{item.products?.title || item.product_name}</div>
-                              <div className="text-xs text-gray-600">{item.quantity} × {formatCurrency(item.price || item.products?.price || 0)}</div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <div className="mt-3 text-xs text-gray-600">Ordered: {new Date(order.created_at).toLocaleString()}</div>
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-            </>
-          )}
+          </div>
         </div>
-      )}
 
-      {/* Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 shadow-lg z-20">
-        <div className="flex">
-          <button
-            onClick={() => setView('list')}
-            className={`flex-1 flex flex-col items-center gap-1 py-3 text-sm font-medium transition-colors ${
-              view === 'list' 
-                ? 'text-blue-600 bg-blue-50' 
-                : 'text-gray-600'
-            }`}
+        {/* Desktop Map */}
+        {openMap && (
+          <div 
+            id='map-desktop'
+            className='hidden m-2 relative md:flex md:w-5/12 lg:w-5/12 rounded-lg bg-white shadow-md overflow-hidden'
+            style={{ minHeight: '600px' }}
           >
-            <Package className="w-5 h-5" />
-            <span>Orders</span>
-          </button>
-          <button
-            onClick={() => setView('map')}
-            className={`flex-1 flex flex-col items-center gap-1 py-3 text-sm font-medium transition-colors ${
-              view === 'map' 
-                ? 'text-blue-600 bg-blue-50' 
-                : 'text-gray-600'
-            }`}
-          >
-            <Map className="w-5 h-5" />
-            <span>Map View</span>
-          </button>
-        </div>
-      </nav>
-    </div>
+            <button 
+              onClick={() => setIsOpenMap(false)}
+              className="absolute top-2 right-2 z-10 bg-white rounded-full p-1 shadow-lg hover:bg-gray-100"
+            >
+              <X className="w-5 h-5 text-gray-600" />
+            </button>
+            <MapplsMap
+              orders={sortedOrders}
+              warehouseLocation={WAREHOUSE}
+              selectedOrderId={selectedOrderId}
+              onOrderSelect={setSelectedOrderId}
+            />
+          </div>
+        )}
+      </div>
+      
+      <BottomNavigation
+        activeView={view}
+        onViewChange={setView}
+      />
+    </main>
   );
 }
